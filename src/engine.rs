@@ -476,6 +476,13 @@ fn route_volume(route: &Route, v: &Volume) -> Value {
     })
 }
 
+/// The volume in a route's props.
+fn route_props_volume(value: &Value) -> Option<Volume> {
+    let Value::Object(obj) = value else { return None };
+    let props = obj.properties.iter().find(|p| p.key == spa_sys::SPA_PARAM_ROUTE_props)?;
+    props_volumes(&props.value).0
+}
+
 /// A route's index, its device, and whether it's an output.
 fn route_of(value: &Value) -> Option<(i32, i32, bool)> {
     let Value::Object(obj) = value else { return None };
@@ -589,7 +596,15 @@ struct RealOutput {
     device: Option<pw::device::Device>,
     card_device: Option<i32>,
     route: Option<Route>,
+    /// The volume in the node's own Props.
     volume: Option<Volume>,
+    /// The volume of the card's active route.
+    route_volume: Option<Volume>,
+    /// Whether this is a sound card's node with routes, whose volume is the active
+    /// route's, as desktops read it. The node's own can be wrong: one made when plugging
+    /// in headphones switches the card's profile says 100% until the first change, though
+    /// the card has the remembered volume (PipeWire 1.6.11).
+    by_route: bool,
     monitor: Option<Volume>,
     /// Whether the device's monitor is also turned down with its volume
     /// (`monitor.channel-volumes`). ALSA devices don't do that, null sinks do.
@@ -597,6 +612,15 @@ struct RealOutput {
 }
 
 impl RealOutput {
+    /// The device's volume, if it's known yet.
+    fn volume(&self) -> Option<&Volume> {
+        if self.by_route {
+            self.route_volume.as_ref()
+        } else {
+            self.volume.as_ref()
+        }
+    }
+
     /// The gain the monitor applies, which the post meter undoes.
     fn monitor_gain(&self) -> Option<Volume> {
         monitor_gain(self.volume.as_ref(), self.monitor.as_ref(), self.monitor_follows_volume)
@@ -952,7 +976,7 @@ impl Inner {
 
     /// Shows a change to the real device's volume, made anywhere, on Equalizer's output.
     fn follow_real(&mut self) {
-        let volume = self.real.as_ref().and_then(|r| r.volume.as_ref());
+        let volume = self.real.as_ref().and_then(RealOutput::volume);
         let action = self.sync.device_reported(volume, self.chains[0].control.is_some(), Instant::now());
         self.act(action);
     }
@@ -961,7 +985,7 @@ impl Inner {
     fn forward_volume(&mut self, v: Volume) {
         let device = match &self.real {
             None => RealDevice::Absent,
-            Some(r) => r.volume.as_ref().map_or(RealDevice::NoVolume, RealDevice::Volume),
+            Some(r) => r.volume().map_or(RealDevice::NoVolume, RealDevice::Volume),
         };
         let action = self.sync.sink_reported(v, device, self.chains[0].control.is_some(), Instant::now());
         self.act(action);
@@ -1317,6 +1341,14 @@ fn track_real_output(inner: &Rc<RefCell<Inner>>) {
                 real.monitor_follows_volume = follows;
                 s.update_post_gain();
             }
+            if let Some(routes) = props.get("device.routes")
+                && props.get("device.api") == Some("alsa")
+                && let Some(inner) = weak2.upgrade()
+                && let Ok(mut s) = inner.try_borrow_mut()
+                && let Some(real) = s.real.as_mut()
+            {
+                real.by_route = routes.parse::<u32>().is_ok_and(|n| n > 0);
+            }
             let device = props.get("device.id").and_then(|v| v.parse().ok());
             let card_device = props.get("card.profile.device").and_then(|v| v.parse().ok());
             if let (Some(inner), Some(device), Some(card_device)) = (weak2.upgrade(), device, card_device) {
@@ -1341,8 +1373,11 @@ fn track_real_output(inner: &Rc<RefCell<Inner>>) {
             if volume.is_some() {
                 real.volume = volume;
             }
+            let by_route = real.by_route;
             s.update_post_gain();
-            s.follow_real();
+            if !by_route {
+                s.follow_real();
+            }
         })
         .register();
     node.subscribe_params(&[spa::param::ParamType::Props]);
@@ -1357,6 +1392,8 @@ fn track_real_output(inner: &Rc<RefCell<Inner>>) {
         card_device: None,
         route: None,
         volume: None,
+        route_volume: None,
+        by_route: false,
         monitor: None,
         monitor_follows_volume: false,
     });
@@ -1374,12 +1411,27 @@ fn bind_route(inner: &Rc<RefCell<Inner>>, device_id: u32, card_device: i32) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("equalizer: can't set the volume through the device: {e}");
+            real.by_route = false;
             return;
         }
     };
-    let weak = Rc::downgrade(inner);
+    let (weak, weak2) = (Rc::downgrade(inner), Rc::downgrade(inner));
     let listener = device
         .add_listener_local()
+        // The routes are asked for each time the device says its params changed, as
+        // pipewire-pulse does. Subscribing to them brings only the first answer for a
+        // sound card, whose device WirePlumber owns (PipeWire 1.6.11): a switch to
+        // headphones went unnoticed, and the next volume change, sent to the old route,
+        // switched the card back to it.
+        .info(move |info| {
+            if info.change_mask().contains(pw::device::DeviceChangeMask::PARAMS)
+                && let Some(inner) = weak2.upgrade()
+                && let Ok(s) = inner.try_borrow()
+                && let Some(device) = s.real.as_ref().and_then(|r| r.device.as_ref())
+            {
+                device.enum_params(0, Some(spa::param::ParamType::Route), 0, u32::MAX);
+            }
+        })
         .param(move |_, id, _, _, param| {
             if id != spa::param::ParamType::Route {
                 return;
@@ -1395,11 +1447,21 @@ fn bind_route(inner: &Rc<RefCell<Inner>>, device_id: u32, card_device: i32) {
                 && output
                 && real.card_device == Some(device)
             {
-                real.route = Some(Route { index, device });
+                let before = real.route.replace(Route { index, device });
+                real.route_volume = route_props_volume(&value);
+                let by_route = real.by_route;
+                let switched = before.is_some_and(|r| r.index != index);
+                if switched {
+                    trace!("volume: the real device switched to route {index}");
+                    // Another port, with a volume of its own: as for another device.
+                    s.sync.device_changed();
+                }
+                if switched || by_route {
+                    s.follow_real();
+                }
             }
         })
         .register();
-    device.subscribe_params(&[spa::param::ParamType::Route]);
     real.card_device = Some(card_device);
     real.device = Some(device);
     real._device_listener = Some(listener);
@@ -2401,6 +2463,16 @@ mod tests {
         assert_eq!(value(spa_sys::SPA_PARAM_ROUTE_save), Some(Value::Bool(true)));
         let props = value(spa_sys::SPA_PARAM_ROUTE_props).unwrap();
         assert_eq!(props_volumes(&props).0, Some(vol(&[0.3, 0.3], false)));
+    }
+
+    #[test]
+    fn a_routes_volume_is_read_from_its_props() {
+        let v = route_volume(&Route { index: 1, device: 3 }, &vol(&[0.3, 0.2], true));
+        assert_eq!(route_props_volume(&v), Some(vol(&[0.3, 0.2], true)));
+        assert_eq!(
+            route_props_volume(&volume_props(&vol(&[0.3], false), spa::param::ParamType::Props)),
+            None
+        );
     }
 
     fn soft_volumes(v: &Value) -> (Option<Vec<f32>>, Option<bool>) {
