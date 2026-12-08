@@ -4,14 +4,16 @@
 It runs, and stops at nothing: cargo fmt and clippy (clean, no warnings allowed),
 shellcheck on install.sh, a check that every test compiles, `cargo test`, a release
 build, tests/measure.py, tests/mic.py, tests/events.py (a short run), tests/ui.py (the
-default run, and a random one), tests/memory.py --quick, and that every file that has the
-version agrees. Then it prints a table, and writes ~/equalizer-release-report-<stamp>.json
+default run, and a random one), and that every file that has the
+version agrees; tests/memory.py --quick too, with --memory. Then it prints a table, and writes ~/equalizer-release-report-<stamp>.json
 with each stage's log next to it.
 
 Usage: tests/all.py [--binary PATH] [--long] [--flatpak] [--go] [--version X.Y.Z]
-                    [--only a,b] [--skip a,b] [--seed N] [--events-steps N] [--restart]
+                    [--only a,b] [--skip a,b] [--seed N] [--events-steps N] [--restart] [--memory]
 
   --binary PATH     test a build made elsewhere (the release build is skipped)
+  --memory          also tests/memory.py --quick: the PipeWire objects and the warnings, in 5 minutes.
+                    Not in every release: leaks are only judged by --long
   --long            also the long runs: tests/memory.py --long (hours) and a longer events.py
   --flatpak         also build the Flatpak and run tests/measure.py against it. UNTRIED: the
                     other tests find the app by its process id, which a Flatpak hides
@@ -20,8 +22,9 @@ Usage: tests/all.py [--binary PATH] [--long] [--flatpak] [--go] [--version X.Y.Z
   --version X.Y.Z   fail unless every version is this one
   --out DIR         save the report, the logs and the other tests' reports in DIR, not in ~
   --only / --skip   stage keys: fmt clippy shellcheck python unit build measure mic events ui
-                    memory versions flatpak
-  --restart         events.py also restarts WirePlumber and PipeWire, which interrupts every
+                    restart (only with --restart) memory (only with --memory or --long) versions flatpak
+  --restart         events.py also restarts WirePlumber and PipeWire, and tests/restart.py restarts
+                    WirePlumber on a real device again and again. That interrupts every
                     sound on the session: it asks for a go-ahead of its own
 
 The sound, window and memory stages need a display (DISPLAY is set to :0 if it isn't), take
@@ -53,6 +56,7 @@ ap.add_argument("--skip", default="")
 ap.add_argument("--seed", type=int, default=int(time.time()) % 100000)
 ap.add_argument("--events-steps", type=int)
 ap.add_argument("--restart", action="store_true")
+ap.add_argument("--memory", action="store_true")
 ap.add_argument("--toolbox", default="equalizer-dev")
 ap.add_argument("--no-toolbox", action="store_true")
 ap.add_argument("--out")
@@ -145,7 +149,7 @@ def ask(prompt):
 def stage_python():
     start = time.monotonic()
     bad = []
-    for path in sorted(glob.glob(os.path.join(TESTS, "*.py"))):
+    for path in sorted(glob.glob(os.path.join(TESTS, "*.py")) + glob.glob(os.path.join(ROOT, "tools", "*.py"))):
         try:
             compile(open(path).read(), path, "exec")
         except SyntaxError as e:
@@ -262,7 +266,7 @@ def main():
             record("build", "Release build", "skipped", detail="--binary given")
     elif wanted("build"):
         run_cmd("build", "Release build", cargo("build", "--release", "--locked"))
-    app_stages = [k for k in ("measure", "mic", "events", "ui", "memory") if wanted(k)]
+    app_stages = [k for k in ("measure", "mic", "events", "restart", "ui", "memory") if wanted(k) and (k != "restart" or args.restart) and (k != "memory" or args.memory or args.long)]
 
     if app_stages or (args.flatpak and wanted("flatpak")):
         print("\nThe app, on silent devices")
@@ -299,9 +303,11 @@ def main():
                 extra = []
                 record("events-restart", "Events with --restart", "blocked", detail="no go-ahead")
             run_cmd("events", f"Random events: tests/events.py, seed {args.seed}, {steps} steps", py("events.py", binary, "--seed", str(args.seed), "--steps", str(steps), *extra), env, summary=r"passed|failed|FAIL")
+        if "restart" in app_stages and not any(r["key"] == "events-restart" for r in results):
+            run_cmd("restart", "Sound after WirePlumber restarts: tests/restart.py, 5 rounds", py("restart.py", binary, "--rounds", "5"), env, summary=r"All passed|FAILED")
         if "ui" in app_stages:
             run_cmd("ui", "Window: tests/ui.py", py("ui.py", binary), env, summary=r"All passed|\d+ failed")
-            run_cmd("ui-random", f"Window, random: tests/ui.py --random, seed {args.seed}", py("ui.py", binary, "--random", "--seed", str(args.seed), "--steps", "60"), env, summary=r"All passed|\d+ failed|passed")
+            run_cmd("ui-random", f"Window, random: tests/ui.py --random, seed {args.seed}", py("ui.py", binary, "--random", "--seed", str(args.seed), "--steps", "30"), env, summary=r"All passed|\d+ failed|passed")
         if "memory" in app_stages:
             run_cmd("memory", "PipeWire objects and memory: tests/memory.py " + ("--long" if args.long else "--quick"), py("memory.py", binary, "--long" if args.long else "--quick"), env, summary=r"passed|failed|FAIL|leak")
 

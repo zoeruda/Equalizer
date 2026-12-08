@@ -21,7 +21,7 @@ The names run only those parts. With none, it runs all three.
 import json, math, os, re, shutil, signal, struct, subprocess, sys, tempfile, time, wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import bad_app_lines
+from common import Results, bad_app_lines, band, effect, graph, node_exists, peak_db, response, run, tone_db, ui_all, ui_app, ui_clickable, ui_do, ui_in_list, wait_for, write_tone
 
 import gi
 
@@ -44,65 +44,13 @@ EFFECTS = ["gate", "autogain", "compressor", "loudness", "limiter"]
 tmp = tempfile.mkdtemp(prefix="eqmic")
 cfg = os.path.join(tmp, "cfg", "equalizer")
 os.makedirs(cfg)
-fails = []
+results = Results()
+fails, report, check = results.fails, results.report, results.check
+sleep = time.sleep
 app_stderr = open(os.path.join(tmp, "app-stderr.txt"), "a")  # what the app prints, checked at the end
 
 
-def run(*a):
-    try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=20).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-
-
-def sleep(s):
-    time.sleep(s)
-
-
-def wait_for(cond, timeout=6.0, step=0.1):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        v = cond()
-        if v:
-            return v
-        sleep(step)
-    return cond()
-
-
-def report(ok, text):
-    print(f"  {'ok  ' if ok else 'FAIL'} {text}")
-    if not ok:
-        fails.append(text)
-    return ok
-
-
-def check(name, got, want, tol=0.6):
-    report(abs(got - want) <= tol, f"{name:<52} got {got:+7.2f}  want {want:+7.2f} dB")
-
-
 # ---- PipeWire state ----
-
-
-def graph():
-    """Nodes by id, links as (output node, input node), and each client's process id."""
-    try:
-        objs = json.loads(run("pw-dump") or "[]")
-    except json.JSONDecodeError:
-        return {}, [], {}
-    nodes, links, clients = {}, [], {}
-    for o in objs:
-        info = o.get("info") or {}
-        if o.get("type") == "PipeWire:Interface:Node":
-            nodes[o["id"]] = info.get("props") or {}
-        elif o.get("type") == "PipeWire:Interface:Link":
-            links.append((info.get("output-node-id"), info.get("input-node-id")))
-        elif o.get("type") == "PipeWire:Interface:Client":
-            clients[o["id"]] = str((info.get("props") or {}).get("application.process.id"))
-    return nodes, links, clients
-
-
-def node_exists(name):
-    return any(p.get("node.name") == name for p in graph()[0].values())
 
 
 def is_source(props):
@@ -156,48 +104,7 @@ def default_source_name():
 
 
 def tone(freq, db=LEVEL_DB, seconds=1.0):
-    path = os.path.join(tmp, "tone.wav")
-    amp = 2147483647 * 10 ** (db / 20)
-    with wave.open(path, "wb") as w:
-        w.setnchannels(2), w.setsampwidth(4), w.setframerate(RATE)
-        data = bytearray()
-        for i in range(int(RATE * seconds)):
-            s = int(amp * math.sin(2 * math.pi * freq * i / RATE))
-            data += struct.pack("<ii", s, s)
-        w.writeframes(bytes(data))
-    return path
-
-
-def samples(path):
-    with wave.open(path) as w:
-        ch, width = w.getnchannels(), w.getsampwidth()
-        raw = w.readframes(w.getnframes())
-    assert width == 4, "recorded in s32"
-    return struct.unpack("<%di" % (len(raw) // 4), raw)[::ch]
-
-
-def tone_db(path, freq):
-    """Level of just the test frequency once it has settled, relative to full scale.
-    Recorded at 32 bits, so a gate's deep cut is still measured, not lost in rounding."""
-    v = samples(path)
-    n = RATE // 10
-    coeff = 2 * math.cos(2 * math.pi * freq / RATE)
-    levels = []
-    for s in range(0, max(1, len(v) - n), n):
-        a = b = 0.0
-        for x in v[s : s + n]:
-            a, b = x + coeff * a - b, a
-        levels.append(math.sqrt(max(a * a + b * b - coeff * a * b, 0.0)) * 2 / n)
-    levels.sort()
-    settled = levels[int(len(levels) * 0.8)] if levels else 0.0
-    return 20 * math.log10(max(settled, 1e-9 * 2147483647) / 2147483647)
-
-
-def peak_db(path):
-    """Highest sample after the first moments of the tone."""
-    v = samples(path)
-    first = next((i for i, x in enumerate(v) if abs(x) > 2**16), 0)
-    return 20 * math.log10(max(max(map(abs, v[first + RATE // 10 :]), default=1), 1) / 2147483647)
+    return write_tone(os.path.join(tmp, "tone.wav"), freq, db, seconds, width=4)
 
 
 def measure(freq, db=LEVEL_DB, seconds=1.0):
@@ -215,82 +122,7 @@ def measure(freq, db=LEVEL_DB, seconds=1.0):
     return tone_db(out, freq)
 
 
-def response(kind, f0, gain, q, f):
-    w0, w = 2 * math.pi * f0 / RATE, 2 * math.pi * f / RATE
-    alpha, c, a = math.sin(w0) / (2 * q), math.cos(w0), 10 ** (gain / 40)
-    co = {
-        "Bell": (1 + alpha * a, -2 * c, 1 - alpha * a, 1 + alpha / a, -2 * c, 1 - alpha / a),
-        "HighPass": ((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + alpha, -2 * c, 1 - alpha),
-    }[kind]
-    num = complex(co[0] + co[1] * math.cos(w) + co[2] * math.cos(2 * w), -co[1] * math.sin(w) - co[2] * math.sin(2 * w))
-    den = complex(co[3] + co[4] * math.cos(w) + co[5] * math.cos(2 * w), -co[4] * math.sin(w) - co[5] * math.sin(2 * w))
-    return 20 * math.log10(max(abs(num / den), 1e-6))
-
-
 # ---- The window, through accessibility ----
-
-
-def ui_app(pid):
-    desktop = Atspi.get_desktop(0)
-    for i in range(desktop.get_child_count()):
-        a = desktop.get_child_at_index(i)
-        try:
-            if a and a.get_process_id() == pid:
-                return a
-        except GLib.Error:
-            pass
-    return None
-
-
-def ui_all(root, role, name=None):
-    """Showing objects with this role (and name), depth first. Containers can lack the
-    showing state while their contents have it, so the whole tree is searched. An open
-    popover can be reached from two parents, so each object is only visited once."""
-    found, seen = [], set()
-
-    def walk(o, depth):
-        if depth > 60 or o in seen:
-            return
-        seen.add(o)
-        try:
-            if (
-                o.get_role_name() == role
-                and (name is None or o.get_name() == name)
-                and o.get_state_set().contains(Atspi.StateType.SHOWING)
-            ):
-                found.append(o)
-            for i in range(o.get_child_count()):
-                c = o.get_child_at_index(i)
-                if c:
-                    walk(c, depth + 1)
-        except GLib.Error:
-            pass
-
-    if root:
-        walk(root, 0)
-    return found
-
-
-def ui_clickable(obj):
-    action = obj.get_action_iface()
-    return bool(action) and action.get_n_actions() > 0
-
-
-def ui_in_list(obj):
-    """Whether this sits in a list, as the entries in a preset list do. The button that
-    opens the list has the same name as the preset it shows."""
-    o = obj.get_parent()
-    for _ in range(8):
-        if o is None:
-            return False
-        if o.get_role_name() in ("list item", "list"):
-            return True
-        o = o.get_parent()
-    return False
-
-
-def ui_do(obj):
-    return ui_clickable(obj) and obj.get_action_iface().do_action(0)
 
 
 class Window:
@@ -390,7 +222,7 @@ class App:
         # --background starts with the window hidden, as at login.
         self.p = subprocess.Popen([BIN] + (["--background"] if hidden else []), env=env, stderr=app_stderr)
         self.volume = None
-        if wait_for(lambda: self.p.poll() is not None, timeout=1.0):
+        if wait_for(lambda: self.p.poll() is not None, timeout=0.5):
             raise RuntimeError("the app exited right away: is another copy running?")
         if mic_on:
             if not wait_for(lambda: node_exists(SOURCE), timeout=8):
@@ -420,18 +252,6 @@ class App:
 
     def __exit__(self, *a):
         self.close()
-
-
-def band(kind, freq, gain, q):
-    return {"kind": kind, "freq": freq, "gain": gain, "q": q, "enabled": True}
-
-
-def effect(name, **params):
-    def mutate(sound):
-        sound["effects"][name]["enabled"] = True
-        sound["effects"][name]["params"].update(params)
-
-    return mutate
 
 
 # ---- The tests ----
@@ -659,8 +479,7 @@ def main():
         print("The app prints no warnings")
         report(not printed, "nothing" if not printed else printed[0][:200])
         shutil.rmtree(tmp, ignore_errors=True)
-    print(f"\n{len(fails)} failed" if fails else "\nAll passed")
-    sys.exit(1 if fails else 0)
+    sys.exit(results.finish())
 
 
 main()

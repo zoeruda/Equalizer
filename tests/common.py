@@ -1,5 +1,5 @@
-"""Helpers shared by the newer tests (tests/events.py). measure.py, mic.py and memory.py
-keep their own copies for now."""
+"""Helpers shared by the tests: PipeWire, tones and what they measure, the window through
+accessibility, and the ok and FAIL lines. The tests import what they use from here."""
 import json, math, os, re, signal, struct, subprocess, tempfile, time, wave
 
 RATE = 48000
@@ -47,6 +47,22 @@ def graph():
 
 def node_exists(name):
     return any(p.get("node.name") == name for p in graph()[0].values())
+
+
+def node_channels(name):
+    """How many channel volumes the node itself has: what the app sees, which can differ from
+    pactl's list (WirePlumber puts back a saved volume, whatever channels the device has now)."""
+    try:
+        objs = json.loads(run("pw-dump") or "[]")
+    except json.JSONDecodeError:
+        return None
+    for o in objs:
+        info = o.get("info") or {}
+        if o.get("type") == "PipeWire:Interface:Node" and (info.get("props") or {}).get("node.name") == name:
+            for prop in info.get("params", {}).get("Props", []):
+                if "channelVolumes" in prop:
+                    return len(prop["channelVolumes"])
+    return None
 
 
 def linked_to(source_name):
@@ -105,6 +121,110 @@ def source_outputs(prefix="equalizer_"):
 
 
 # ---- Sound ----
+# Tones are 16 bit unless a test needs more: mic.py records at 32 bits, so a gate's deep cut
+# is measured and not lost in rounding.
+
+
+def write_tone(path, freq, db, seconds=1.0, width=2):
+    """A stereo sine at `db` below full scale, as a wav file with `width` bytes a sample."""
+    full = 2 ** (8 * width - 1) - 1
+    amp = full * 10 ** (db / 20)
+    with wave.open(path, "wb") as w:
+        w.setnchannels(2), w.setsampwidth(width), w.setframerate(RATE)
+        data = bytearray()
+        pack = "<hh" if width == 2 else "<ii"
+        for i in range(int(RATE * seconds)):
+            s = int(amp * math.sin(2 * math.pi * freq * i / RATE))
+            data += struct.pack(pack, s, s)
+        w.writeframes(bytes(data))
+    return path
+
+
+def samples(path):
+    """The first channel of a 16 or 32 bit wav file, and its full scale."""
+    with wave.open(path) as w:
+        ch, width = w.getnchannels(), w.getsampwidth()
+        raw = w.readframes(w.getnframes())
+    code = {2: "h", 4: "i"}[width]
+    return struct.unpack(f"<{len(raw) // width}{code}", raw)[::ch], 2 ** (8 * width - 1) - 1
+
+
+def tone_db(path, freq):
+    """Level of just the test frequency once it has settled, relative to full scale.
+    Measuring only that frequency keeps the click when a tone starts from hiding a deep cut."""
+    v, full = samples(path)
+    n = RATE // 10
+    coeff = 2 * math.cos(2 * math.pi * freq / RATE)
+    levels = []
+    for s in range(0, max(1, len(v) - n), n):
+        a = b = 0.0
+        for x in v[s : s + n]:
+            a, b = x + coeff * a - b, a
+        levels.append(math.sqrt(max(a * a + b * b - coeff * a * b, 0.0)) * 2 / n)
+    levels.sort()
+    settled = levels[int(len(levels) * 0.8)] if levels else 0.0
+    floor = 1e-3 if full == 32767 else 1e-9 * full
+    return 20 * math.log10(max(settled, floor) / full)
+
+
+def peak_db(path):
+    """Highest sample after the first moments of the tone."""
+    v, full = samples(path)
+    first = next((i for i, x in enumerate(v) if abs(x) > (8 if full == 32767 else 2**16)), 0)
+    return 20 * math.log10(max(max(map(abs, v[first + RATE // 10 :]), default=1), 1) / full)
+
+
+def response(kind, f0, gain, q, f):
+    """What a biquad of this kind should do to `f`, in dB (the RBJ cookbook's)."""
+    w0, w = 2 * math.pi * f0 / RATE, 2 * math.pi * f / RATE
+    alpha, c, a = math.sin(w0) / (2 * q), math.cos(w0), 10 ** (gain / 40)
+    s = 2 * math.sqrt(a) * alpha
+    co = {
+        "Bell": (1 + alpha * a, -2 * c, 1 - alpha * a, 1 + alpha / a, -2 * c, 1 - alpha / a),
+        "LowShelf": (a * ((a + 1) - (a - 1) * c + s), 2 * a * ((a - 1) - (a + 1) * c), a * ((a + 1) - (a - 1) * c - s), (a + 1) + (a - 1) * c + s, -2 * ((a - 1) + (a + 1) * c), (a + 1) + (a - 1) * c - s),
+        "HighShelf": (a * ((a + 1) + (a - 1) * c + s), -2 * a * ((a - 1) + (a + 1) * c), a * ((a + 1) + (a - 1) * c - s), (a + 1) - (a - 1) * c + s, 2 * ((a - 1) - (a + 1) * c), (a + 1) - (a - 1) * c - s),
+        "LowPass": ((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + alpha, -2 * c, 1 - alpha),
+        "HighPass": ((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + alpha, -2 * c, 1 - alpha),
+        "Notch": (1, -2 * c, 1, 1 + alpha, -2 * c, 1 - alpha),
+    }[kind]
+    num = complex(co[0] + co[1] * math.cos(w) + co[2] * math.cos(2 * w), -co[1] * math.sin(w) - co[2] * math.sin(2 * w))
+    den = complex(co[3] + co[4] * math.cos(w) + co[5] * math.cos(2 * w), -co[4] * math.sin(w) - co[5] * math.sin(2 * w))
+    return 20 * math.log10(max(abs(num / den), 1e-6))
+
+
+def band(kind, freq, gain, q):
+    return {"kind": kind, "freq": freq, "gain": gain, "q": q, "enabled": True}
+
+
+def effect(name, **params):
+    """A change to a sound that turns an effect on with these parameters."""
+
+    def mutate(sound):
+        sound["effects"][name]["enabled"] = True
+        sound["effects"][name]["params"].update(params)
+
+    return mutate
+
+
+class Results:
+    """The ok and FAIL lines of a test, and what failed."""
+
+    def __init__(self):
+        self.fails = []
+
+    def report(self, ok, text):
+        print(f"  {'ok  ' if ok else 'FAIL'} {text}", flush=True)
+        if not ok:
+            self.fails.append(text)
+        return ok
+
+    def check(self, name, got, want, tol=0.6):
+        self.report(abs(got - want) <= tol, f"{name:<52} got {got:+7.2f}  want {want:+7.2f} dB")
+
+    def finish(self):
+        """The last line tests/all.py looks for. Returns the exit code."""
+        print(f"\n{len(self.fails)} failed" if self.fails else "\nAll passed")
+        return 1 if self.fails else 0
 
 
 class Tones:
@@ -114,33 +234,10 @@ class Tones:
         self.tmp = tmp
 
     def tone(self, freq, db, seconds, name="tone.wav"):
-        path = os.path.join(self.tmp, name)
-        amp = 32767 * 10 ** (db / 20)
-        with wave.open(path, "wb") as w:
-            w.setnchannels(2), w.setsampwidth(2), w.setframerate(RATE)
-            data = bytearray()
-            for i in range(int(RATE * seconds)):
-                s = int(amp * math.sin(2 * math.pi * freq * i / RATE))
-                data += struct.pack("<hh", s, s)
-            w.writeframes(bytes(data))
-        return path
+        return write_tone(os.path.join(self.tmp, name), freq, db, seconds)
 
     def level(self, path, freq):
-        with wave.open(path) as w:
-            ch = w.getnchannels()
-            raw = w.readframes(w.getnframes())
-        v = struct.unpack("<%dh" % (len(raw) // 2), raw)[::ch]
-        n = RATE // 10
-        coeff = 2 * math.cos(2 * math.pi * freq / RATE)
-        levels = []
-        for s in range(0, max(1, len(v) - n), n):
-            a = b = 0.0
-            for x in v[s : s + n]:
-                a, b = x + coeff * a - b, a
-            levels.append(math.sqrt(max(a * a + b * b - coeff * a * b, 0.0)) * 2 / n)
-        levels.sort()
-        settled = levels[int(len(levels) * 0.8)] if levels else 0.0
-        return 20 * math.log10(max(settled, 1e-3) / 32767)
+        return tone_db(path, freq)
 
     def measure(self, record_from, into, freq=1000, db=-20.0, seconds=1.0):
         """Plays a tone into `into` and records what `record_from` (a silent device) plays."""
@@ -180,7 +277,18 @@ def ui_app(pid):
     return None
 
 
-def ui_all(root, role, name=None):
+def named(role, name=None):
+    """A match for ui_all: an object with this role (and name)."""
+    return lambda o: o.get_role_name() == role and (name is None or o.get_name() == name)
+
+
+def ui_all(root, match, name=None):
+    """Showing objects that match (a function, or a role and optionally a name), depth first.
+    Containers can lack the showing state while their contents have it, so the whole tree is
+    searched. An open popover can be reached from two parents, so each object is only
+    visited once."""
+    if not callable(match):
+        match = named(match, name)
     found, seen = [], set()
 
     def walk(o, depth):
@@ -188,7 +296,7 @@ def ui_all(root, role, name=None):
             return
         seen.add(o)
         try:
-            if o.get_role_name() == role and (name is None or o.get_name() == name) and o.get_state_set().contains(Atspi.StateType.SHOWING):
+            if match(o) and o.get_state_set().contains(Atspi.StateType.SHOWING):
                 found.append(o)
             for i in range(o.get_child_count()):
                 c = o.get_child_at_index(i)
@@ -205,6 +313,23 @@ def ui_all(root, role, name=None):
 def ui_clickable(obj):
     action = obj.get_action_iface()
     return bool(action) and action.get_n_actions() > 0
+
+
+def ui_in_list(obj):
+    """Whether this sits in a list, as the entries in a preset list do. The button that
+    opens the list has the same name as the preset it shows."""
+    o = obj.get_parent()
+    for _ in range(8):
+        if o is None:
+            return False
+        if o.get_role_name() in ("list item", "list"):
+            return True
+        o = o.get_parent()
+    return False
+
+
+def ui_do(obj, action=0):
+    return ui_clickable(obj) and obj.get_action_iface().do_action(action)
 
 
 class Window:
@@ -319,7 +444,13 @@ def reported_ms(sink):
 # Known and fine. GTK's own warnings and criticals are not: they mean a widget was used
 # wrongly. Only what the test machine's own session prints belongs here, never what one
 # person's settings cause.
-KNOWN_APP_LINES = [r"unknown resource \d+ op:7", r"^equalizer-trace:"]
+KNOWN_APP_LINES = [
+    r"unknown resource \d+ op:7",
+    r"^equalizer-trace:",
+    # GTK's frame clock under the compositor, one to a few per run, seen with an idle window
+    # on this VM (GNOME) and on real machines: not the app's doing.
+    r"gdk_frame_timings_\w+",
+]
 
 
 def bad_app_lines(text):

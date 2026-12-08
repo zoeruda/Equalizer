@@ -69,6 +69,9 @@ import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, Gio, GLib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import Results, ui_all, ui_app, wait_for
+
 APP_ID = "io.github.zoeruda.Equalizer"
 REMOTE = "org.gnome.Mutter.RemoteDesktop"
 CAST = "org.gnome.Mutter.ScreenCast"
@@ -81,28 +84,8 @@ KEYS = {"1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10,
         "down": 108, "left": 105, "right": 106, "tab": 15, "delete": 111, "plus": 78}  # the keypad's plus
 LEFT_BUTTON = 272
 
-fails = []
-
-
-def sleep(s):
-    time.sleep(s)
-
-
-def wait_for(cond, timeout=6.0, step=0.1):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        v = cond()
-        if v:
-            return v
-        sleep(step)
-    return cond()
-
-
-def report(ok, text):
-    print(f"  {'ok  ' if ok else 'FAIL'} {text}", flush=True)
-    if not ok:
-        fails.append(text)
-    return ok
+outcome = Results()
+fails, report, sleep = outcome.fails, outcome.report, time.sleep
 
 
 # ---- The pointer and the keyboard ----
@@ -227,39 +210,6 @@ class Hands:
 
 
 # ---- The window, through accessibility ----
-
-
-def ui_app(pid):
-    desktop = Atspi.get_desktop(0)
-    for i in range(desktop.get_child_count()):
-        a = desktop.get_child_at_index(i)
-        try:
-            if a and a.get_process_id() == pid:
-                return a
-        except GLib.Error:
-            pass
-    return None
-
-
-def ui_all(root, match):
-    found, seen = [], set()
-
-    def walk(o, depth):
-        if depth > 60 or o in seen:
-            return
-        seen.add(o)
-        try:
-            if match(o) and o.get_state_set().contains(Atspi.StateType.SHOWING):
-                found.append(o)
-            for i in range(o.get_child_count()):
-                c = o.get_child_at_index(i)
-                if c:
-                    walk(c, depth + 1)
-        except GLib.Error:
-            pass
-
-    walk(root, 0)
-    return found
 
 
 def box(obj):
@@ -777,15 +727,11 @@ def mic(app, win, hands):
 
 # ---- Lines the app prints ----
 
-# Lines that are known and fine. GTK's own warnings and criticals are not: they mean a widget
-# was used wrongly. (Only what this machine's session prints belongs here, never what one
-# person's own settings cause.)
-KNOWN_LINES = [r"unknown resource \d+ op:7"]
-
-
 def bad_lines(text):
-    return [l for l in text.splitlines()
-            if re.search(r"WARNING|CRITICAL|panicked|\*\*\s*ERROR|Gtk-|Gdk-|Adwaita-", l) and not any(re.search(k, l) for k in KNOWN_LINES)]
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from common import bad_app_lines  # the known lines are listed there, for every test
+
+    return bad_app_lines(text)
 
 
 # ---- More cases ----
@@ -1274,8 +1220,7 @@ def main():
         if fails and messages:
             print("\nThe app's messages:\n" + messages[-3000:])
         shutil.rmtree(tmp, ignore_errors=True)
-    print(f"\n{len(fails)} failed" if fails else "\nAll passed")
-    sys.exit(1 if fails else 0)
+    sys.exit(outcome.finish())
 
 
 if __name__ == "__main__":

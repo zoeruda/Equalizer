@@ -598,9 +598,12 @@ def rules(step, check_sound, check_delay=False):
             (va, ma), (vb, mb) = a, b
             if ma != mb:
                 return (va, ma, vb, mb)
-            if len(va) == len(vb):
+            # The app compares the node's own channels, and a device can have more of them than
+            # pactl lists (WirePlumber restores a saved 6-channel volume onto a stereo device).
+            seen = node_channels(want)
+            if len(va) == len(vb) and seen in (None, len(va)):
                 ok = all(abs(x - y) <= 0.5 for x, y in zip(va, vb))
-            else:  # one has fewer channels: the loudest is what they share
+            else:  # one has other channels: the loudest is what they share
                 ok = abs(max(va) - max(vb)) <= 0.5
             return None if ok else (va, ma, vb, mb)
 
@@ -704,11 +707,6 @@ finally:
     report["noted"] = w.noted
     if w.noted:
         print(f"noted, not a failure: {len(w.noted)} lines like “{w.noted[0]}”")
-        # With the trace around them, to see what the app was doing when they came.
-        try:
-            report["app_log_with_noted"] = open(w.stderr_path, errors="replace").read().splitlines()[-600:]
-        except OSError:
-            pass
         # With the trace around them, to see what the app was doing when they came.
         try:
             report["app_log_with_noted"] = open(w.stderr_path, errors="replace").read().splitlines()[-600:]

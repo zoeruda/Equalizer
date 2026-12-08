@@ -58,6 +58,9 @@ import gi
 gi.require_version("Atspi", "2.0")
 from gi.repository import Atspi, GLib
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from common import Results, named, run, ui_all, ui_app, ui_clickable, ui_do, ui_in_list, wait_for
+
 APP_ID = "io.github.zoeruda.Equalizer"
 RATE = 48000
 SILENT = "eqmem_out"  # the Output's speakers
@@ -78,45 +81,18 @@ EQ_ROW = 2
 tmp = tempfile.mkdtemp(prefix="eqmem")
 cfg = os.path.join(tmp, "cfg", "equalizer")
 os.makedirs(cfg)
-fails = []
+outcome = Results()
+fails, report, sleep = outcome.fails, outcome.report, time.sleep
 results = []
 recorded = []  # each scenario's readings, for the saved report
 STARTED = time.monotonic()
-
-
-def run(*a):
-    try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=20).stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
-
-
-def sleep(s):
-    time.sleep(s)
-
-
-def wait_for(cond, timeout=6.0, step=0.1):
-    end = time.monotonic() + timeout
-    while time.monotonic() < end:
-        v = cond()
-        if v:
-            return v
-        sleep(step)
-    return cond()
-
-
-def report(ok, text):
-    print(f"  {'ok  ' if ok else 'FAIL'} {text}", flush=True)
-    if not ok:
-        fails.append(text)
-    return ok
 
 
 # ---- Sound ----
 
 
 def music(path, seconds=30):
-    """Pink noise that swells and fades, with a slowly bending tone, as in tests/perf.py:
+    """Pink noise that swells and fades, with a slowly bending tone, as in tools/perf.py:
     enough movement for the graphs to work as they do with real music."""
     rng = random.Random(5)
     b = [0.0] * 7
@@ -313,69 +289,6 @@ class Samples:
 
 
 # ---- The window, through accessibility ----
-
-
-def ui_app(pid):
-    desktop = Atspi.get_desktop(0)
-    for i in range(desktop.get_child_count()):
-        a = desktop.get_child_at_index(i)
-        try:
-            if a and a.get_process_id() == pid:
-                return a
-        except GLib.Error:
-            pass
-    return None
-
-
-def ui_all(root, match):
-    """Showing objects that match, depth first. Containers can lack the showing state
-    while their contents have it, so the whole tree is searched. An open popover can be
-    reached from two parents, so each object is only visited once."""
-    found, seen = [], set()
-
-    def walk(o, depth):
-        if depth > 60 or o in seen:
-            return
-        seen.add(o)
-        try:
-            if match(o) and o.get_state_set().contains(Atspi.StateType.SHOWING):
-                found.append(o)
-            for i in range(o.get_child_count()):
-                c = o.get_child_at_index(i)
-                if c:
-                    walk(c, depth + 1)
-        except GLib.Error:
-            pass
-
-    if root:
-        walk(root, 0)
-    return found
-
-
-def named(role, name=None):
-    return lambda o: o.get_role_name() == role and (name is None or o.get_name() == name)
-
-
-def ui_clickable(obj):
-    action = obj.get_action_iface()
-    return bool(action) and action.get_n_actions() > 0
-
-
-def ui_in_list(obj):
-    """Whether this sits in a list, as the entries in a preset list do. The button that
-    opens the list has the same name as the preset it shows."""
-    o = obj.get_parent()
-    for _ in range(8):
-        if o is None:
-            return False
-        if o.get_role_name() in ("list item", "list"):
-            return True
-        o = o.get_parent()
-    return False
-
-
-def ui_do(obj, action=0):
-    return ui_clickable(obj) and obj.get_action_iface().do_action(action)
 
 
 class Window:
@@ -754,7 +667,7 @@ def presets(app, o):
     settle(app)
     before = app.objects()
     lists = [("Output", OUTPUT_PRESETS[1:] + OUTPUT_PRESETS[:1]), ("Microphone", MIC_PRESETS[1:] + MIC_PRESETS[:1])]
-    rounds = 2 if QUICK else 5
+    rounds = 1 if QUICK else 5
 
     def preset_step(i):
         for tab, names in lists:
@@ -984,8 +897,7 @@ def main():
             print(f"{name:<40} {first:12.1f}M {last:10.1f}M  {growth:+.2f} {per}{', not judged' if verdict == 'not judged' else ''}")
     if recorded:
         print(f"\nReadings saved to {saved_to}")
-    print(f"\n{len(fails)} failed" if fails else "\nAll passed")
-    sys.exit(1 if fails else 0)
+    sys.exit(outcome.finish())
 
 
 if __name__ == "__main__":

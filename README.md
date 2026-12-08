@@ -196,19 +196,28 @@ entry in the `EFFECTS` table in `model.rs`, plus a place in `Direction::chain`.
     DISPLAY=:0 python3 tests/ui.py target/release/equalizer
     DISPLAY=:0 python3 tests/ui.py target/release/equalizer --random --seed 1
     DISPLAY=:0 python3 tests/events.py target/release/equalizer
+    DISPLAY=:0 python3 tests/restart.py target/release/equalizer
 
-The second one runs the real app with tones going to a temporary silent device. It
+`tests/common.py` is not a test: the helpers (tones, the window through accessibility, the
+ok and FAIL lines) that the scripts share.
+
+`tests/measure.py` runs the real app with tones going to a temporary silent device. It
 compares what comes out with what the graph shows, and it needs a display and a
 running PipeWire session. It also fails when the installed LSP Plugins have a control
 the app doesn't know, as after an LSP update: look at what the control does, then add
 it to `LEFT_AT_DEFAULT` in `src/model.rs` with the reason, and run
 `UPDATE_KNOWN_PORTS=1 cargo test known_ports`.
+The list it checks against is `tests/known-ports.json`, which that command rewrites.
 
-The third does the same for the Microphone. It never opens your real microphone: it
+`tests/mic.py` does the same for the Microphone. It never opens your real microphone: it
 plays its tones into a temporary fake one. It also clicks through the Microphone tab
 using accessibility (AT-SPI), so it needs the Python bindings for it (`python3-gi`
 with `Atspi` 2.0), and the window must stay uncovered. Quit Equalizer before running
 either one, as only one copy can run.
+
+`tests/restart.py` restarts WirePlumber again and again with the Output on a real device, and
+checks that the sound comes back. It interrupts every sound on the session, so run it when
+nothing is playing.
 
 `tests/events.py` does random things to the running app from a seed: volume changes
 from both sides (with late and repeated reports), devices going and coming back, the
@@ -218,7 +227,7 @@ the device, Equalizer's volume is the device's, the Output plays through the rig
 device, nothing records by itself, a player keeps playing, `state.json` says what the
 window shows). A failure prints the seed: run it again with `--seed N --until K`.
 
-The fourth looks for memory leaks. It repeats what a user does again and again
+`tests/memory.py` looks for memory leaks. It repeats what a user does again and again
 (playing music, hiding and showing the window, switching pages and tabs, turning
 Active off and on, loading presets, adding bands, plugging in a device) and fails when
 the app's memory keeps growing or its PipeWire objects aren't back to what they were.
@@ -236,7 +245,7 @@ the binary to run only those: `playback`, `hide`, `pages`, `active`, `presets` o
   find where a failing scenario's memory goes:
   `tests/memory.py target/release/equalizer hide --wrap heaptrack`.
 
-The fifth checks what the pointer and the keyboard do: double-clicks and drags on the
+`tests/ui.py` checks what the pointer and the keyboard do: double-clicks and drags on the
 graph, double-clicks on the sliders, and typing in the numbers beside them, on the
 Output's Equalizer and Compressor pages and on the Microphone's tab. Accessibility
 can't press and release a pointer, so it sends a real pointer and real keys through
@@ -244,7 +253,8 @@ GNOME's remote-desktop interface, and it only runs in a GNOME session. It leaves
 chains off, so no sound is touched. For about two minutes the pointer and the keyboard
 are the test's.
 
-`tests/all.py` runs all of the above before a release, and more: `cargo fmt --check`,
+`tests/all.py` runs what a release needs: `cargo test`, `measure.py`, `mic.py`, `events.py` and
+`ui.py` (both runs), and more: `cargo fmt --check`,
 `cargo clippy` with no warnings allowed, `shellcheck install.sh`, a release build, and a
 check that every file with the version number agrees. It stops at nothing, prints one
 table at the end, and saves a report in your home folder (`--out DIR` puts it elsewhere).
@@ -253,7 +263,9 @@ table at the end, and saves a report in your home folder (`--out DIR` puts it el
 
 It asks before it takes the screen and the pointer, about 15 to 20 minutes with the
 window uncovered, and asks you to quit Equalizer first. `--long` adds the hour-long
-memory run and a longer events run, `--binary PATH` tests a build made elsewhere, and
+memory run and a longer events run, `--memory` adds the five-minute memory check (PipeWire
+objects and warnings; it judges no leaks), `--restart` adds the WirePlumber restarts
+(they interrupt all sound), `--binary PATH` tests a build made elsewhere, and
 `--only` and `--skip` pick stages (`tests/all.py --help` lists them). The apps run with
 `MALLOC_PERTURB_` set, so that using freed memory shows, on top of glibc's own checks.
 `--flatpak` builds the Flatpak and runs `tests/measure.py` against it; it hasn't been
@@ -263,12 +275,12 @@ tried yet.
 
 A bug that only shows on your hardware (a volume that drops, a device that doesn't
 come back, sound that's late) is easiest to fix when the report has what happened and
-when. `tests/record.py` records it. It only reads: it never starts or stops a chain,
+when. `tools/record.py` records it. It only reads: it never starts or stops a chain,
 changes a volume or a device, or plays a sound, and its level meters are marked as
 meters, so they don't turn on the microphone icon or switch Bluetooth headphones to
 their headset profile.
 
-    python3 tests/record.py --launch equalizer
+    python3 tools/record.py --launch equalizer
 
 It starts the app with `EQUALIZER_TRACE=1` (for the Flatpak:
 `--launch "flatpak run --env=EQUALIZER_TRACE=1 io.github.zoeruda.Equalizer"`) and
@@ -285,6 +297,18 @@ stay in.
 asks after each whether anything was off, and `--keep 10` holds only the last ten minutes
 and writes the report when you add a mark, for leaving it running all day. Without
 `--launch`, start the app yourself; the timeline then has no trace lines.
+
+## Comparing two builds' CPU use
+
+`tools/perf.py` runs two builds in turn, each playing the same music-like test signal into a
+temporary silent device, and compares the CPU they use while they draw their graphs: playing
+with 5 bands, with 32, hidden in the background, and silent.
+
+    DISPLAY=:0 python3 tools/perf.py OLD_BINARY NEW_BINARY [--quick] [--seconds N]
+
+Keep the window on screen and uncovered while it runs (a covered window counts as hidden),
+and quit Equalizer first. It takes about 9 minutes, 5 with `--quick`. Your settings are
+left alone and nothing reaches the speakers.
 
 ## Special recognition
 

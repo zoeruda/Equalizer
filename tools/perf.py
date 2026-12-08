@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares the CPU two builds of the app use while they show their graphs.
 
-Usage: tests/perf.py OLD_BINARY NEW_BINARY [--quick] [--seconds N]
+Usage: tools/perf.py OLD_BINARY NEW_BINARY [--quick] [--seconds N]
 
 Each build is run in turn with a fresh temporary config, playing a music-like test
 signal into a temporary silent device, so nothing reaches the speakers and your own

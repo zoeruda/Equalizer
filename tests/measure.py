@@ -8,7 +8,7 @@ volume. It needs an X display (DISPLAY) for the window. Usage: tests/measure.py 
 import json, math, os, re, shutil, signal, struct, subprocess, sys, tempfile, time, wave
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import bad_app_lines
+from common import Results, bad_app_lines, band, node_exists, peak_db, response, run, tone_db, wait_for, write_tone
 
 BIN = os.path.abspath(sys.argv[1])
 RATE = 48000
@@ -16,12 +16,11 @@ LEVEL_DB = -20.0
 tmp = tempfile.mkdtemp(prefix="eqtest")
 cfg = os.path.join(tmp, "cfg", "equalizer")
 os.makedirs(cfg)
-fails = []
+results = Results()
+fails, check = results.fails, results.check
 app_stderr = open(os.path.join(tmp, "app-stderr.txt"), "a")  # what the app prints, checked at the end
 
 
-def run(*a):
-    return subprocess.run(a, capture_output=True, text=True).stdout.strip()
 
 
 module = run("pactl", "load-module", "module-null-sink", "sink_name=eqmeasure", "sink_properties=device.description=EqMeasure")
@@ -31,47 +30,7 @@ assert "eqmeasure" in run("pactl", "list", "short", "sinks"), "silent test devic
 
 
 def tone(freq, db=LEVEL_DB, seconds=1.0):
-    path = os.path.join(tmp, "tone.wav")
-    amp = 32767 * 10 ** (db / 20)
-    with wave.open(path, "wb") as w:
-        w.setnchannels(2), w.setsampwidth(2), w.setframerate(RATE)
-        data = bytearray()
-        for i in range(int(RATE * seconds)):
-            s = int(amp * math.sin(2 * math.pi * freq * i / RATE))
-            data += struct.pack("<hh", s, s)
-        w.writeframes(bytes(data))
-    return path
-
-
-def tone_db(path, freq):
-    """Level of just the test frequency once it has settled, relative to full
-    scale. Measuring only that frequency keeps the click when a tone starts from
-    hiding a deep cut."""
-    with wave.open(path) as w:
-        ch = w.getnchannels()
-        raw = w.readframes(w.getnframes())
-    v = struct.unpack("<%dh" % (len(raw) // 2), raw)[::ch]
-    n = RATE // 10
-    coeff = 2 * math.cos(2 * math.pi * freq / RATE)
-    levels = []
-    for s in range(0, max(1, len(v) - n), n):
-        a = b = 0.0
-        for x in v[s : s + n]:
-            a, b = x + coeff * a - b, a
-        levels.append(math.sqrt(max(a * a + b * b - coeff * a * b, 0.0)) * 2 / n)
-    levels.sort()
-    settled = levels[int(len(levels) * 0.8)] if levels else 0.0
-    return 20 * math.log10(max(settled, 1e-3) / 32767)
-
-
-def peak_db(path):
-    """Highest sample after the first moments of the tone."""
-    with wave.open(path) as w:
-        ch = w.getnchannels()
-        raw = w.readframes(w.getnframes())
-    v = struct.unpack("<%dh" % (len(raw) // 2), raw)[::ch]
-    first = next((i for i, x in enumerate(v) if abs(x) > 8), 0)
-    return 20 * math.log10(max(max(map(abs, v[first + RATE // 10 :]), default=1), 1) / 32767)
+    return write_tone(os.path.join(tmp, "tone.wav"), freq, db, seconds)
 
 
 def measure(freq, db=LEVEL_DB, seconds=1.0, into="equalizer_sink"):
@@ -85,23 +44,6 @@ def measure(freq, db=LEVEL_DB, seconds=1.0, into="equalizer_sink"):
     rec.send_signal(signal.SIGINT)
     rec.wait()
     return tone_db(out, freq)
-
-
-def response(kind, f0, gain, q, f):
-    w0, w = 2 * math.pi * f0 / RATE, 2 * math.pi * f / RATE
-    alpha, c, a = math.sin(w0) / (2 * q), math.cos(w0), 10 ** (gain / 40)
-    s = 2 * math.sqrt(a) * alpha
-    co = {
-        "Bell": (1 + alpha * a, -2 * c, 1 - alpha * a, 1 + alpha / a, -2 * c, 1 - alpha / a),
-        "LowShelf": (a * ((a + 1) - (a - 1) * c + s), 2 * a * ((a - 1) - (a + 1) * c), a * ((a + 1) - (a - 1) * c - s), (a + 1) + (a - 1) * c + s, -2 * ((a - 1) + (a + 1) * c), (a + 1) + (a - 1) * c - s),
-        "HighShelf": (a * ((a + 1) + (a - 1) * c + s), -2 * a * ((a - 1) + (a + 1) * c), a * ((a + 1) + (a - 1) * c - s), (a + 1) - (a - 1) * c + s, 2 * ((a - 1) - (a + 1) * c), (a + 1) - (a - 1) * c - s),
-        "LowPass": ((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + alpha, -2 * c, 1 - alpha),
-        "HighPass": ((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + alpha, -2 * c, 1 - alpha),
-        "Notch": (1, -2 * c, 1, 1 + alpha, -2 * c, 1 - alpha),
-    }[kind]
-    num = complex(co[0] + co[1] * math.cos(w) + co[2] * math.cos(2 * w), -co[1] * math.sin(w) - co[2] * math.sin(2 * w))
-    den = complex(co[3] + co[4] * math.cos(w) + co[5] * math.cos(2 * w), -co[4] * math.sin(w) - co[5] * math.sin(2 * w))
-    return 20 * math.log10(max(abs(num / den), 1e-6))
 
 
 def default_state():
@@ -129,7 +71,8 @@ class App:
         if trace:
             env["EQUALIZER_TRACE"] = "1"
         self.p = subprocess.Popen([BIN], env=env, stderr=app_stderr)
-        time.sleep(1.8)
+        wait_for(lambda: node_exists("equalizer_sink") and run("pactl", "get-sink-volume", "equalizer_sink"), timeout=6, step=0.1)
+        time.sleep(0.5)  # the chain loads and the volume is put back as saved
         # The app's volume is the silent device's, at whatever it was last set to, which
         # would shift every measurement. The raw values keep any left/right difference.
         self.volume = re.findall(r": (\d+) /", run("pactl", "get-sink-volume", "equalizer_sink"))
@@ -150,18 +93,31 @@ class App:
         run("pactl", "set-sink-volume", "equalizer_sink", *self.volume)
         self.p.terminate()
         self.p.wait()
-        time.sleep(0.3)
+        wait_for(lambda: not node_exists("equalizer_sink"), timeout=3, step=0.05)
+        time.sleep(0.1)
 
 
-def check(name, got, want, tol=0.6):
-    ok = abs(got - want) <= tol
-    print(f"  {'ok  ' if ok else 'FAIL'} {name:<46} got {got:+7.2f}  want {want:+7.2f} dB")
-    if not ok:
-        fails.append(name)
+class SharedApp(App):
+    """One app for a run of cases that each set the volumes they need: starts with the first
+    and quits at finish(), not after every case."""
 
+    def __init__(self, *a, **k):
+        self.args = (a, k)
+        self.running = False
 
-def band(kind, freq, gain, q):
-    return {"kind": kind, "freq": freq, "gain": gain, "q": q, "enabled": True}
+    def __enter__(self):
+        if not self.running:
+            App.__init__(self, *self.args[0], **self.args[1])
+            self.running = True
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    def finish(self):
+        if self.running:
+            App.__exit__(self)
+            self.running = False
 
 
 print("The plugin's controls are all known")
@@ -532,8 +488,9 @@ print("A headphone button just after a change from the desktop")
 # press comes, within the half second the late report is waited for.
 
 # Up and down, after a change in either direction.
+shared = SharedApp(lambda s: None, trace=True)
 for to, pressed, gap_ms in [(t, p, g) for t, p in ((70, 49), (70, 51), (30, 49), (30, 51)) for g in (100, 300, 450)]:
-    with App(lambda s: None, trace=True) as app:
+    with shared as app:
         run("pactl", "set-sink-volume", "eqmeasure", "50%")
         time.sleep(0.8)
         run("pactl", "set-sink-volume", "equalizer_sink", f"{to}%")
@@ -552,6 +509,8 @@ for to, pressed, gap_ms in [(t, p, g) for t, p in ((70, 49), (70, 51), (30, 49),
             for l in lines[-8:]:
                 print("       " + l)
 
+shared.finish()
+
 print("The headphones' button back to a volume the desktop just stepped through")
 # The volume keys step up (or down) several times and each step reaches the headphones.
 # Then the headphones' own button goes the other way. Its steps are the same size, so it
@@ -560,9 +519,10 @@ print("The headphones' button back to a volume the desktop just stepped through"
 # step is reported as Bluetooth headphones do: the new volume, the old one once more,
 # the new one.
 
+shared = SharedApp(lambda s: None, trace=True)
 for steps, presses in (((50, 56, 62, 69), (62, 63, 56)), ((50, 44, 38, 33), (38, 37, 44))):
     for pressed, gap_ms in [(p, g) for p in presses for g in (150, 450)]:
-        with App(lambda s: None, trace=True) as app:
+        with shared as app:
             run("pactl", "set-sink-volume", "eqmeasure", f"{steps[0]}%")
             time.sleep(0.8)
             for before, to in zip(steps, steps[1:]):
@@ -584,6 +544,8 @@ for steps, presses in (((50, 56, 62, 69), (62, 63, 56)), ((50, 44, 38, 33), (38,
                 lines = [l for l in open(os.path.join(tmp, "app-stderr.txt"), errors="replace").read().splitlines() if "volume:" in l]
                 for l in lines[-4:]:
                     print("       " + l)
+
+shared.finish()
 
 print("The Output comes back to its device")
 # Bluetooth headphones replace their output when they switch to their headset profile and
@@ -689,5 +651,4 @@ if printed:
 else:
     print("  ok   nothing")
 shutil.rmtree(tmp, ignore_errors=True)
-print(f"\n{len(fails)} failed" if fails else "\nAll passed")
-sys.exit(1 if fails else 0)
+sys.exit(results.finish())
