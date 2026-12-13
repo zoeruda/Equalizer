@@ -75,6 +75,8 @@ class World:
         self.player_target = None
         self.pinned = None  # a player that asked for the app's device and for no fallback
         self.pinned_leaks = set()  # the devices it was seen linked to, other than that one
+        self.heal_n = 0
+        self.heal_problem = None  # set by ev_heal_pinned: what went wrong, for rule 10
         self.active = True
         self.default_before = default_sink()
         self.source_before = run("pactl", "get-default-source") or None
@@ -335,7 +337,7 @@ def ev_player():
     path = tones.tone(220, -45, 300, name="player.wav")
     # Like a real player: it follows the default device, which is the app's while on.
     w.player_log = os.path.join(tmp, "player.log")
-    w.player = subprocess.Popen(["pw-play", path], stderr=open(w.player_log, "w"))
+    w.player = subprocess.Popen(["pw-play", "-P", NO_RESTORE_TARGET, path], stderr=open(w.player_log, "w"))
     return "player started on the default device"
 
 
@@ -352,6 +354,76 @@ def ev_pinned_player():
     path = tones.tone(330, -45, 300, name="pinned.wav")
     w.pinned = subprocess.Popen(["pw-play", f"--target={SINK}", "-P", NO_FALLBACK, path], stderr=subprocess.DEVNULL)
     return f"pinned player started on {SINK} (dont-fallback)"
+
+
+def player_links(proc):
+    """The nodes a player's output goes to."""
+    nodes, links, clients = graph()
+    ids = {i for i, p in nodes.items() if clients.get(p.get("client.id")) == str(proc.pid)}
+    return sorted({nodes[i].get("node.name") for o, i in links if o in ids and i in nodes})
+
+
+def wait_for_log(text, since, timeout=8.0):
+    """Waits for a line with `text` in the app's output past the byte offset `since`."""
+    def seen():
+        with open(w.stderr_path, errors="replace") as f:
+            f.seek(since)
+            return text in f.read()
+    return wait_for(seen, timeout=timeout, step=0.02)
+
+
+def ev_heal_pinned():
+    """A player that ends while the app is moving it off the app's device leaves WirePlumber
+    remembering the real device as that application's target, and the next stream of the same
+    name then skips the app. The app has to put that right: after Active goes off with a
+    player attached and the player ends at once, Active on and a new player of the same name
+    must still play through the app's device. Rule 10.
+
+    The name is new each time, so no earlier run, and no entry from one, can matter. It
+    doesn't set state.restore-target: WirePlumber's remembering is what's tested."""
+    if not w.active_now() or not node_exists(SINK):
+        return None
+    w.heal_n += 1
+    name = f"eqevents-heal-{os.getpid()}-{w.heal_n}"
+    props = "{ application.name = %s }" % name
+    path = tones.tone(260, -50, 60, name="heal.wav")
+    players = []
+
+    def start():
+        players.append(subprocess.Popen(["pw-play", "-P", props, path], stderr=subprocess.DEVNULL))
+        return players[-1]
+
+    try:
+        first = start()
+        if not wait_for(lambda: player_links(first) == [SINK], timeout=6):
+            w.heal_problem = f"the first player went to {player_links(first) or 'nothing'}, not {SINK}"
+            return "heal: first player didn't reach the app's device"
+        since = os.path.getsize(w.stderr_path)
+        w.win.set_active(False)
+        # It's pinned for a moment, while the app waits for its streams to leave. End it then.
+        if not wait_for_log("streams: pinning stream", since):
+            w.heal_problem = "the app never pinned the player when Active went off"
+            return "heal: no pin seen"
+        first.kill()
+        first.wait()
+        if not wait_for_log("unloading", since):
+            w.heal_problem = "the chain didn't unload after Active went off"
+            return "heal: no unload seen"
+        w.win.set_active(True)
+        if not wait_for(lambda: node_exists(SINK), timeout=8):
+            w.heal_problem = "Active on didn't bring the app's device back"
+            return "heal: device didn't come back"
+        time.sleep(0.5)
+        second = start()
+        got = wait_for(lambda: player_links(second), timeout=6)
+        if got != [SINK]:
+            w.heal_problem = f"a new player named like one that ended while it was moved went to {got or 'nothing'}, not {SINK}"
+        return "heal: player ended while pinned, then a new one of its name started"
+    finally:
+        for p in players:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
 
 
 def settle(seconds=1.0):
@@ -506,6 +578,7 @@ EVENTS = [
     (2, ev_tab),
     (2, ev_player),
     (2, ev_pinned_player),
+    (1, ev_heal_pinned),
 ]
 
 
@@ -657,6 +730,11 @@ def rules(step, check_sound, check_delay=False):
     if w.pinned_leaks:
         bad(f"9. a player that asked for {SINK} with no fallback was linked to {', '.join(sorted(w.pinned_leaks))}")
         w.pinned_leaks = set()
+    # 10. A player that ended while it was being moved doesn't leave the next one of its name
+    # skipping the app's device (WirePlumber remembers a stream's target by its name).
+    if w.heal_problem:
+        bad("10. " + w.heal_problem)
+        w.heal_problem = None
     return problems
 
 

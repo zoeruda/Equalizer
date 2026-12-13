@@ -27,7 +27,7 @@ import sys
 import tempfile
 import time
 
-from common import RATE, Tones, linked_to, node_exists, run, sinks, wait_for
+from common import NO_RESTORE_TARGET, RATE, Tones, linked_to, node_exists, run, sinks, wait_for
 
 ap = argparse.ArgumentParser()
 ap.add_argument("binary")
@@ -104,7 +104,7 @@ def keep_playing():
     players[:] = [p for p in players if p.poll() is None]
     while len(players) < 2:
         latency = ["--latency=75ms"] if players else []
-        players.append(subprocess.Popen(["pw-play", *latency, tone], stderr=subprocess.DEVNULL))
+        players.append(subprocess.Popen(["pw-play", *latency, "-P", NO_RESTORE_TARGET, tone], stderr=subprocess.DEVNULL))
         started[players[-1]] = time.monotonic()
 
 

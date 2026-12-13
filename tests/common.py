@@ -4,6 +4,14 @@ import json, math, os, re, signal, struct, subprocess, tempfile, time, wave
 
 RATE = 48000
 NO_FALLBACK = "{ node.dont-fallback = true node.dont-reconnect = true }"
+# For a player that follows the default device, as a real one does. WirePlumber remembers the
+# target of a stream by its application name (~/.local/state/wireplumber/stream-properties) and
+# sends the next stream with that name there, whatever the default is. The app pins the streams
+# on its device to the real one when a chain turns off, and a stream that ends while pinned
+# leaves that target behind: the next `pw-play` then skips the app's device, which broke
+# restart.py until the entry was removed by hand. This property makes WirePlumber neither save
+# nor restore a target for the stream, so a test can't leave one or be fooled by an old one.
+NO_RESTORE_TARGET = "{ state.restore-target = false }"
 
 
 def run(*a, timeout=20):
@@ -450,6 +458,13 @@ KNOWN_APP_LINES = [
     # GTK's frame clock under the compositor, one to a few per run, seen with an idle window
     # on this VM (GNOME) and on real machines: not the app's doing.
     r"gdk_frame_timings_\w+",
+    # GTK probing Vulkan on a machine whose GPU the Vulkan driver can't use (this VM's virtual
+    # GPU, with Mesa 26.2: radv fails to initialize it). GTK then says "Not using Vulkan:
+    # device is CPU" and draws with GL, as it does without Vulkan at all. The app has no say in
+    # it, and the tests keep the default renderer on purpose, so these two lines are allowed
+    # rather than the renderer being changed. Any other Vulkan warning still fails.
+    r"Gdk-WARNING.*Vulkan: .*radv_physical_device\.c:\d+: failed to query GPU info",
+    r"Gdk-WARNING.*Vulkan: Loader Message: setup_loader_term_phys_devs: Call to 'vkEnumeratePhysicalDevices'",
 ]
 
 

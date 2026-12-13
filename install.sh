@@ -44,8 +44,12 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 is_fedora_based() {
+    local ids
+    # Read into a variable and match it, rather than piping into grep -q: with pipefail,
+    # grep -q closing the pipe early can make the pipeline fail even when it matched.
     # shellcheck source=/dev/null
-    (. "$OS_RELEASE" && echo " ${ID:-} ${ID_LIKE:-} ") 2>/dev/null | grep -q ' fedora '
+    ids=$( (. "$OS_RELEASE" && echo " ${ID:-} ${ID_LIKE:-} ") 2>/dev/null) || return 1
+    [[ $ids == *' fedora '* ]]
 }
 
 # Everything but Rust, which the toolbox gets from the home folder rather than dnf.
@@ -142,7 +146,8 @@ if ! build_tools_ready; then
     command -v cargo >/dev/null || die "Rust isn't installed. Get version $MIN_RUST or newer, for example from https://rustup.rs"
 
     in_box() { toolbox run -c "$BOX" "$@"; }
-    if ! toolbox list --containers | grep -qw "$BOX"; then
+    # A here-string, not a pipe into grep -q (see is_fedora_based).
+    if ! grep -qw "$BOX" <<<"$(toolbox list --containers)"; then
         toolbox create -y -c "$BOX"
     fi
     # Also repairs a container whose setup was interrupted on an earlier run.

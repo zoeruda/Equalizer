@@ -36,7 +36,8 @@ The apps under test run with MALLOC_PERTURB_ set (freed memory is overwritten, s
 shows), on top of glibc's own checks, which are always on: a double free aborts the app, and
 the tests see it as a crash. MALLOC_CHECK_=3 is added only where glibc's libc_malloc_debug.so
 is installed (since glibc 2.34 it does nothing without it, and this VM doesn't have it); the
-report says which it was. AddressSanitizer, for what these miss, is a one-off for Part 8.
+report says which it was. For what these miss, tests/asan.py runs the tests under AddressSanitizer,
+on demand.
 """
 import argparse, datetime, glob, json, os, re, shlex, shutil, subprocess, sys, time
 

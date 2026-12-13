@@ -12,7 +12,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue" alt="License: GPL-3.0-or-later"></a>
 </p>
 
-> **Early release:** this is version 0.0.7, so expect rough edges and changes between versions.
+> **Early release:** this is version 0.0.8, so expect rough edges and changes between versions.
 
 ![Equalizer's graph with five bands over a live spectrum, with the effect chain in the sidebar](docs/screenshot.png)
 
@@ -270,6 +270,17 @@ objects and warnings; it judges no leaks), `--restart` adds the WirePlumber rest
 `MALLOC_PERTURB_` set, so that using freed memory shows, on top of glibc's own checks.
 `--flatpak` builds the Flatpak and runs `tests/measure.py` against it; it hasn't been
 tried yet.
+
+`tests/asan.py` is run on demand, not by `all.py`: it builds Equalizer with
+AddressSanitizer (a nightly Rust toolchain with `rust-src`, in the toolbox) into
+`~/.cache/equalizer-asan-target`, then runs `measure.py`, `mic.py`, `events.py` and
+`memory.py --quick` against that build. A bad memory access or a double free in the app's
+code ends it with a report naming the function and line where the memory was used,
+freed and allocated. It found a use-after-free in the level meters that every other test
+had missed. The app runs two to three times slower, so a stage that fails with no
+sanitizer report is most likely that. `tests/asan.py --help` has the details.
+
+    DISPLAY=:0 python3 tests/asan.py --go
 
 ## Recording a bug report
 

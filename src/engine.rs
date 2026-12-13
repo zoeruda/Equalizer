@@ -274,8 +274,32 @@ struct NodeInfo {
     /// registry doesn't announce that property, so the flag is set from the node's full
     /// properties by `watch_stream`; it's shared so that doesn't need `Inner`.
     dont_fallback: Rc<Cell<bool>>,
+    /// What WirePlumber files a stream's remembered settings under (`restore_key`). Also
+    /// only in the full properties, so it's set by `watch_stream`, and shared like the flag.
+    key: Rc<RefCell<Option<String>>>,
     /// The device it belongs to, such as a sound card or Bluetooth headphones.
     device: Option<u32>,
+}
+
+/// The key WirePlumber files a stream's remembered settings, its target among them, under
+/// (`formKey` in its `state-stream.lua`): a notification by its role, any other stream by the
+/// first of its application id, application name, media name and node name.
+fn restore_key(class: &str, prop: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let class = class.strip_prefix("Stream/")?;
+    if prop("media.role").as_deref() == Some("Notification") {
+        return Some(format!("{class}:media.role:Notification"));
+    }
+    ["application.id", "application.name", "media.name", "node.name"]
+        .iter()
+        .find_map(|k| prop(k).map(|v| format!("{class}:{k}:{v}")))
+}
+
+/// Whether a stream just got, from WirePlumber's memory, a target that a stream of the same
+/// key left behind: it ended while it was being moved to `left[key]`, before the app could
+/// let go of it, and WirePlumber saved that target for the key. Only that exact target is
+/// taken back: a device someone picked for the application is something else.
+fn leftover_target(left: &HashMap<String, String>, key: &str, restored_to: &str) -> bool {
+    left.get(key).is_some_and(|device| device == restored_to)
 }
 
 /// The real device a chain should use, from those there are now (in the order they're
@@ -767,6 +791,8 @@ struct Chain {
     draining: Option<Drain>,
     /// Streams sent to a real device while turning off, to let go of afterward.
     pinned: Vec<u32>,
+    /// The device `pinned` were sent to.
+    pinned_to: Option<String>,
     /// Settings that arrived before the plugin chain finished starting.
     pending: Vec<(String, f32)>,
 }
@@ -785,6 +811,7 @@ impl Chain {
             previous_default: None,
             draining: None,
             pinned: vec![],
+            pinned_to: None,
             pending: vec![],
         }
     }
@@ -801,8 +828,11 @@ impl Chain {
 }
 
 struct Meter {
-    stream: pw::stream::StreamRc,
+    /// Declared before the stream it listens to, so it's dropped first: dropping it unhooks
+    /// it from the stream, which writes into the stream's memory. The other way round
+    /// that's a write into freed memory (found by AddressSanitizer, tests/asan.py).
     _listener: pw::stream::StreamListener<MeterData>,
+    stream: pw::stream::StreamRc,
 }
 
 struct MeterData {
@@ -834,6 +864,12 @@ struct Inner {
     stream_props: HashMap<u32, (pw::node::NodeListener, Node)>,
     /// The chains' own streams to the real devices, by node id (see `StreamState`).
     chain_streams: HashMap<u32, (pw::node::NodeListener, Node, Rc<RefCell<StreamState>>)>,
+    /// Streams that ended while they were pinned to a device, so before the app could let
+    /// go of them: WirePlumber keeps that target for their key (`restore_key`), and sends
+    /// the next stream with it there, past the app. Key to device name, until one is put right.
+    left_pinned: HashMap<String, String>,
+    /// The target WirePlumber last set on each stream (`target.object`: a device's serial).
+    restored: HashMap<u32, String>,
     /// WirePlumber's stand-in microphones for Bluetooth headphones playing music, by
     /// node id (`bluez5.loopback`). They only work once an app records and the
     /// headphones switch to their headset profile. Headphones that don't need to
@@ -1130,6 +1166,49 @@ impl Inner {
             metadata.set_property(*id, "target.object", Some("Spa:Id"), Some(serial));
         }
         self.chains[dir].pinned = streams;
+        self.chains[dir].pinned_to = destination.map(str::to_string);
+    }
+
+    /// Notes that a stream ended while it was pinned: the app can't let go of it any more,
+    /// and WirePlumber keeps the target it was given for its key.
+    fn note_pinned_ended(&mut self, id: u32, key: Option<String>) {
+        for chain in &mut self.chains {
+            let Some(at) = chain.pinned.iter().position(|&p| p == id) else {
+                continue;
+            };
+            chain.pinned.remove(at);
+            if let (Some(key), Some(to)) = (key.clone(), chain.pinned_to.clone()) {
+                trace!("streams: stream {id} ({key}) ended while pinned to {to}: its target is left in WirePlumber");
+                self.left_pinned.insert(key, to);
+            }
+        }
+    }
+
+    /// Puts right a stream that WirePlumber has just sent to the device that a stream of
+    /// its key left behind (`left_pinned`): the target is cleared, so it follows the default
+    /// again, and WirePlumber forgets it. Needs the stream's key and its restored target,
+    /// which arrive separately, so it's tried when either does. A stream the app pinned itself
+    /// is left alone.
+    fn heal(&mut self, id: u32) {
+        let (Some(serial), Some(info)) = (self.restored.get(&id), self.nodes.get(&id)) else {
+            return;
+        };
+        let Some(key) = info.key.borrow().clone() else { return };
+        if self.chains.iter().any(|c| c.pinned.contains(&id)) {
+            return;
+        }
+        let Some(to) = self.nodes.values().find(|n| n.serial == *serial).map(|n| n.name.clone()) else {
+            return;
+        };
+        if !leftover_target(&self.left_pinned, &key, &to) {
+            return;
+        }
+        trace!("streams: stream {id} ({key}) was sent to {to} by a target WirePlumber kept from one that ended while moved: clearing it");
+        self.left_pinned.remove(&key);
+        self.restored.remove(&id);
+        if let Some(metadata) = &self.metadata {
+            metadata.set_property(id, "target.object", None, None);
+        }
     }
 
     /// Lets pinned streams follow the default device again. This also clears the target
@@ -1177,7 +1256,13 @@ impl Inner {
 
 /// Keeps `flag` the same as the stream's `node.dont-fallback`, from the properties it
 /// reports when it's bound and whenever they change.
-fn watch_stream(node: &Node, flag: Rc<Cell<bool>>) -> pw::node::NodeListener {
+fn watch_stream(
+    node: &Node,
+    id: u32,
+    flag: Rc<Cell<bool>>,
+    key: Rc<RefCell<Option<String>>>,
+    key_known: pw::channel::Sender<u32>,
+) -> pw::node::NodeListener {
     node.add_listener_local()
         .info(move |info| {
             // Only an event that carries the properties says anything about them.
@@ -1186,6 +1271,12 @@ fn watch_stream(node: &Node, flag: Rc<Cell<bool>>) -> pw::node::NodeListener {
             }
             if let Some(props) = info.props() {
                 flag.set(matches!(props.get("node.dont-fallback"), Some("true" | "1")));
+                let now = restore_key(props.get("media.class").unwrap_or_default(), |k| props.get(k).map(str::to_string));
+                if *key.borrow() != now {
+                    *key.borrow_mut() = now;
+                    // The loop looks at the stream again: its restored target may be known already.
+                    let _ = key_known.send(id);
+                }
             }
         })
         .register()
@@ -1627,6 +1718,8 @@ fn run(
         source_props: HashMap::new(),
         stream_props: HashMap::new(),
         chain_streams: HashMap::new(),
+        left_pinned: HashMap::new(),
+        restored: HashMap::new(),
         stand_ins: HashSet::new(),
         registry: registry.clone(),
         post: post.clone(),
@@ -1762,6 +1855,13 @@ fn run(
     // Looks again at a chain's stream a moment after it seemed stuck, and sets it up
     // again if it still is: a suspend drops its links' buffers, and PipeWire negotiates
     // the format afresh as it starts it again.
+    // Looks at a stream again once its key is known, to see if WirePlumber has sent it to a
+    // device that a stream of its key left behind (`Inner::heal`).
+    let (heal_tx, heal_rx) = pw::channel::channel::<u32>();
+    let _heal = {
+        let inner = inner.clone();
+        heal_rx.attach(mainloop.loop_(), move |id| inner.borrow_mut().heal(id))
+    };
     let (stuck_tx, stuck_rx) = pw::channel::channel::<u32>();
     let _stuck = {
         let (inner, again) = (inner.clone(), stuck_tx.clone());
@@ -1814,10 +1914,14 @@ fn run(
                             class: props.get("media.class").unwrap_or_default().to_string(),
                             serial: props.get("object.serial").unwrap_or_default().to_string(),
                             dont_fallback: Rc::new(Cell::new(matches!(props.get("node.dont-fallback"), Some("true" | "1")))),
+                            key: Rc::new(RefCell::new(restore_key(props.get("media.class").unwrap_or_default(), |k| {
+                                props.get(k).map(str::to_string)
+                            }))),
                             device: props.get("device.id").and_then(|v| v.parse().ok()),
                             name: name.clone(),
                         };
                         let no_fallback = info.dont_fallback.clone();
+                        let stream_key = info.key.clone();
                         let dir = if name == SINK_NAME {
                             Some(0)
                         } else if name == SOURCE_NAME {
@@ -1906,7 +2010,7 @@ fn run(
                         if dir.is_none() && props.get("media.class").unwrap_or_default().starts_with("Stream/Output") {
                             match reg.bind::<Node, _>(g) {
                                 Ok(node) => {
-                                    let listener = watch_stream(&node, no_fallback);
+                                    let listener = watch_stream(&node, g.id, no_fallback, stream_key, heal_tx.clone());
                                     inner.borrow_mut().stream_props.insert(g.id, (listener, node));
                                 }
                                 Err(e) => eprintln!("equalizer: can't read the properties of a stream: {e}"),
@@ -1982,6 +2086,20 @@ fn run(
                             .add_listener_local()
                             .property(move |subject, key, _type, value| {
                                 if subject != 0 {
+                                    // A stream's own target: WirePlumber's memory restoring one,
+                                    // or the app's own pin and let go.
+                                    if key == Some("target.object") {
+                                        let mut s = inner2.borrow_mut();
+                                        match value {
+                                            Some(serial) => {
+                                                s.restored.insert(subject, serial.to_string());
+                                                s.heal(subject);
+                                            }
+                                            None => {
+                                                s.restored.remove(&subject);
+                                            }
+                                        }
+                                    }
                                     return 0;
                                 }
                                 let Some(key) = key else { return 0 };
@@ -2047,9 +2165,15 @@ fn run(
                     s.stream_props.remove(&id);
                     s.chain_streams.remove(&id);
                     s.stand_ins.remove(&id);
+                    s.restored.remove(&id);
                 }
                 let removed = inner_rm.borrow_mut().nodes.remove(&id);
                 let Some(removed) = removed else { return };
+                if removed.class.starts_with("Stream/Output") {
+                    // One that ends while pinned leaves its target in WirePlumber.
+                    let key = removed.key.borrow().clone();
+                    inner_rm.borrow_mut().note_pinned_ended(id, key);
+                }
                 let mut needs_rebuild = false;
                 {
                     let mut s = inner_rm.borrow_mut();
@@ -2723,6 +2847,7 @@ mod tests {
             class: class.to_string(),
             serial: String::new(),
             dont_fallback: Rc::new(Cell::new(dont_fallback)),
+            key: Default::default(),
             device: None,
         };
         let nodes = HashMap::from([
@@ -2757,6 +2882,7 @@ mod tests {
             class: "Stream/Output/Audio".to_string(),
             serial: String::new(),
             dont_fallback: flag.clone(),
+            key: Default::default(),
             device: None,
         };
         let nodes = HashMap::from([(2, stream)]);
@@ -2776,11 +2902,54 @@ mod tests {
                 class: "Stream/Output/Audio".to_string(),
                 serial: String::new(),
                 dont_fallback: Rc::new(Cell::new(false)),
+                key: Default::default(),
                 device: None,
             },
         );
         let links = HashMap::from([(10, LinkEnds { input: 1, output: 2 }), (11, LinkEnds { input: 1, output: 3 })]);
         assert!(must_leave(&links, &nodes, 1));
+    }
+
+    /// WirePlumber files a stream's remembered target under the first of these that it has.
+    #[test]
+    fn a_stream_is_filed_under_the_first_name_it_has() {
+        let props = |pairs: &'static [(&str, &str)]| move |k: &str| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| v.to_string());
+        let class = "Stream/Output/Audio";
+        assert_eq!(
+            restore_key(
+                class,
+                props(&[("application.name", "mpv"), ("media.name", "song"), ("node.name", "n")])
+            ),
+            Some("Output/Audio:application.name:mpv".to_string())
+        );
+        assert_eq!(
+            restore_key(class, props(&[("application.id", "org.x"), ("application.name", "mpv")])),
+            Some("Output/Audio:application.id:org.x".to_string())
+        );
+        assert_eq!(
+            restore_key(class, props(&[("media.name", "song"), ("node.name", "n")])),
+            Some("Output/Audio:media.name:song".to_string())
+        );
+        // A notification is told by its role, not its application.
+        assert_eq!(
+            restore_key(class, props(&[("media.role", "Notification"), ("application.name", "mpv")])),
+            Some("Output/Audio:media.role:Notification".to_string())
+        );
+        assert_eq!(restore_key(class, props(&[])), None);
+        assert_eq!(restore_key("Audio/Sink", props(&[("node.name", "n")])), None);
+    }
+
+    /// Only the exact device a stream was left pinned to, for its own key, is taken back.
+    #[test]
+    fn only_a_target_that_was_left_behind_is_taken_back() {
+        let left = HashMap::from([("Output/Audio:application.name:mpv".to_string(), "speakers".to_string())]);
+        let key = "Output/Audio:application.name:mpv";
+        assert!(leftover_target(&left, key, "speakers"));
+        // Another device is somebody's choice.
+        assert!(!leftover_target(&left, key, "headphones"));
+        // Another application is not the one that left it.
+        assert!(!leftover_target(&left, "Output/Audio:application.name:firefox", "speakers"));
+        assert!(!leftover_target(&HashMap::new(), key, "speakers"));
     }
 }
 
