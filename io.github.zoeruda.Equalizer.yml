@@ -41,8 +41,8 @@ modules:
       - install -Dm755 -t /app/lib/spa-0.2/filter-graph _build/spa/plugins/filter-graph/libspa-filter-graph*.so
     sources:
       - type: archive
-        url: https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.6.8/pipewire-1.6.8.tar.gz
-        sha256: 8181172a1d95131f6af8bbc0b98f90b2a33349b042b84c3ce57dd5d11348cc58
+        url: https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/1.6.11/pipewire-1.6.11.tar.gz
+        sha256: f3f70c4af173cc93d05070a9d412efe3ef5889bdf4ac32298e2c0d9ae1350559
 
   - name: lsp-plugins
     buildsystem: simple
